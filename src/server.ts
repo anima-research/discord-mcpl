@@ -105,6 +105,7 @@ import {
 import { UNKNOWN_CHANNEL, explainDiscordError, type ExplainContext } from './discord-errors.js';
 import { saveFiltersFile, loadFiltersFile, DiscordFiltersState, type DiscordFilters } from './filters.js';
 import { StateTracker } from './state.js';
+import { DmOpenState } from './dm-open-state.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { isId, isJsonObject, readJsonFile, usableIds, writeJsonFile, type Usable } from './persisted-json.js';
 import sharp from 'sharp';
@@ -332,6 +333,7 @@ interface SavedTally {
 interface SavedWatermarks {
   watermarks?: Record<string, string>;
   dmChannels?: string[];
+  openDmChannels?: string[];
   missed?: Record<string, SavedTally>;
   owed?: Record<string, OwedMessage[]>;
 }
@@ -360,6 +362,9 @@ function usableWatermarks(value: unknown): Usable<SavedWatermarks> {
     } else if (key === 'dmChannels' && Array.isArray(entries)) {
       out.dmChannels = entries.filter(isId);
       others += entries.length - out.dmChannels.length;
+    } else if (key === 'openDmChannels' && Array.isArray(entries)) {
+      out.openDmChannels = entries.filter(isId);
+      others += entries.length - out.openDmChannels.length;
     } else if (key === 'missed' && isJsonObject(entries)) {
       out.missed = {};
       for (const [channel, tally] of Object.entries(entries)) {
@@ -701,6 +706,10 @@ export class DiscordMcplServer {
   /** discord.js can't enumerate past DM channels, so the reconnect sweep needs
    *  a remembered list of the DMs to scan again. */
   private dmChannelIds = new Set<string>();
+  /** DM channels the host has opened; kept across gateway reconnects and
+   *  persisted in the watermark store so restarts don't revert them to
+   *  invitation-only (`push/event`) delivery. */
+  private openDmState = new DmOpenState();
   private missedTally = new Map<
     string,
     { anchorId: string; talliedThrough: string; messages: number; characters: number }
@@ -2156,6 +2165,7 @@ export class DiscordMcplServer {
         for (const channel of this.channelManager.getOpen()) {
           if (parseMcplChannelId(channel.id)?.channelId === channelId) this.channelManager.close(channel.id);
         }
+        if (this.openDmState.markClosed(channelId)) this.saveWatermark();
         return (
           (wasNew
             ? `Muted channel ${channelId}: no ambient, no wake on mention/reply, and it will not auto-subscribe you back in. Reverse with unmute_channel("${channelId}").`
@@ -2752,6 +2762,10 @@ export class DiscordMcplServer {
     const { value: saved } = readJsonFile(path, 'watermarks', usableWatermarks, {});
     for (const [chan, id] of Object.entries(saved.watermarks ?? {})) this.forwardedWatermark.set(chan, id);
     for (const id of saved.dmChannels ?? []) this.dmChannelIds.add(id);
+    for (const id of saved.openDmChannels ?? []) {
+      this.openDmState.markOpen(id);
+      this.dmChannelIds.add(id);
+    }
     for (const [chan, list] of Object.entries(saved.owed ?? {})) {
       const byId = new Map<string, OwedMessage>();
       for (const item of list) {
@@ -2795,6 +2809,9 @@ export class DiscordMcplServer {
         ),
         ...(this.owed.size > 0
           ? { owed: Object.fromEntries([...this.owed.entries()].sort((a, b) => a[0].localeCompare(b[0]))) }
+          : {}),
+        ...(this.openDmState.size > 0
+          ? { openDmChannels: this.openDmState.list() }
           : {}),
       };
       writeJsonFile(path, out);
@@ -3435,6 +3452,17 @@ export class DiscordMcplServer {
     for (const facts of this.discord.getPostingChannels()) {
       this.channelManager.register(this.guildDescriptor(facts));
     }
+    this.ensureWatermarkLoaded();
+    for (const desc of this.channelManager.getAll()) {
+      const parsed = parseMcplChannelId(desc.id);
+      if (parsed?.guildId !== 'dm') continue;
+      this.restoreOpenDmIfRegistered(parsed.channelId);
+      const wantOpen = this.channelManager.isOpen(desc.id) && !this.isChannelMuted(parsed.channelId);
+      const dmDesc = desc as ChannelDescriptor & { initiallyOpen?: boolean };
+      if (dmDesc.initiallyOpen !== wantOpen) {
+        this.channelManager.register({ ...desc, initiallyOpen: wantOpen } as ChannelDescriptor);
+      }
+    }
     const channels = this.channelManager.getAll();
     dbg('syncChannelsWithHost', { count: channels.length, ids: channels.map((d) => d.id) });
     if (channels.length > 0) {
@@ -3687,13 +3715,85 @@ export class DiscordMcplServer {
     this.saveWatermark();
   }
 
+  private shouldRestoreDmOpen(channelId: string): boolean {
+    this.ensureWatermarkLoaded();
+    return this.openDmState.shouldBeOpen(channelId, {
+      isMuted: this.isChannelMuted(channelId),
+      isSubscribed: this.isChannelSubscribed(channelId),
+    });
+  }
+
+  private restoreOpenDmIfRegistered(channelId: string): boolean {
+    return this.openDmState.restoreIfRegistered(
+      channelId,
+      mcplChannelId('dm', channelId),
+      this.channelManager,
+      {
+        isMuted: this.isChannelMuted(channelId),
+        isSubscribed: this.isChannelSubscribed(channelId),
+        subscribe: (id) => this.subscribeRawChannel(id),
+      },
+    );
+  }
+
+  private rememberOpenDm(channelId: string): void {
+    this.ensureWatermarkLoaded();
+    const dmAdded = !this.dmChannelIds.has(channelId);
+    this.dmChannelIds.add(channelId);
+    const openAdded = this.openDmState.markOpen(channelId);
+    const id = mcplChannelId('dm', channelId);
+    const desc = this.channelManager.get(id) as (ChannelDescriptor & { initiallyOpen?: boolean }) | undefined;
+    if (desc && !this.isChannelMuted(channelId) && desc.initiallyOpen !== true) {
+      this.channelManager.register({ ...desc, initiallyOpen: true } as ChannelDescriptor);
+    }
+    if (dmAdded || openAdded) this.saveWatermark();
+  }
+
+  private forgetOpenDm(channelId: string): void {
+    this.ensureWatermarkLoaded();
+    const removed = this.openDmState.markClosed(channelId);
+    const id = mcplChannelId('dm', channelId);
+    const desc = this.channelManager.get(id) as (ChannelDescriptor & { initiallyOpen?: boolean }) | undefined;
+    if (desc && desc.initiallyOpen) {
+      this.channelManager.register({ ...desc, initiallyOpen: false } as ChannelDescriptor);
+    }
+    if (removed) this.saveWatermark();
+  }
+
+  private async reconcileOpenDmsOnReconnect(): Promise<void> {
+    this.ensureWatermarkLoaded();
+    if (this.openDmState.size === 0) return;
+    const summary = await this.openDmState.reconcileOnReconnect({
+      registry: this.channelManager,
+      mcplId: (channelId) => mcplChannelId('dm', channelId),
+      isMuted: (channelId) => this.isChannelMuted(channelId),
+      isDmAdmitted: (userId) => this.discord.dmUserAdmitted(userId),
+      subscribe: (channelId) => this.subscribeRawChannel(channelId),
+      lookUpDm: (channelId) => this.discord.lookUpServedChannel('dm', channelId),
+      registerDm: (channelId, recipientName, initiallyOpen, recipientId) => {
+        this.registerChannels([
+          toDmDescriptor(channelId, recipientName, initiallyOpen, this.backscrollLimitFor(channelId), recipientId),
+        ]);
+      },
+      onError: (channelId, err) => {
+        console.error(`[discord-mcpl] Open DM ${channelId} couldn't be restored after reconnect (${errorText(err)}).`);
+      },
+    });
+    if (summary.restored.length > 0 || summary.registeredAndOpened.length > 0) {
+      dbg('dm-open:reconciled-on-reconnect', summary);
+    }
+  }
+
   private async registerKeptDms(): Promise<void> {
     if (this.keptDmsLookedUp) return;
     this.keptDmsLookedUp = true;
     this.ensureWatermarkLoaded();
     const found: Array<{ channelId: string; descriptor: ChannelDescriptor; recipientId: string }> = [];
     for (const channelId of [...this.dmChannelIds]) {
-      if (this.channelManager.get(mcplChannelId('dm', channelId))) continue;
+      if (this.channelManager.get(mcplChannelId('dm', channelId))) {
+        this.restoreOpenDmIfRegistered(channelId);
+        continue;
+      }
       let looked: Awaited<ReturnType<DiscordAdapter['lookUpServedChannel']>>;
       try {
         looked = await this.discord.lookUpServedChannel('dm', channelId);
@@ -3704,7 +3804,13 @@ export class DiscordMcplServer {
       if (looked?.kind === 'dm') {
         found.push({
           channelId,
-          descriptor: toDmDescriptor(channelId, looked.recipientName, false, this.backscrollLimitFor(channelId), looked.recipientId),
+          descriptor: toDmDescriptor(
+            channelId,
+            looked.recipientName,
+            this.shouldRestoreDmOpen(channelId),
+            this.backscrollLimitFor(channelId),
+            looked.recipientId,
+          ),
           recipientId: looked.recipientId,
         });
         continue;
@@ -3717,21 +3823,35 @@ export class DiscordMcplServer {
       );
     }
     const still = found.filter(({ channelId, descriptor, recipientId }) => {
-      if (this.channelManager.get(descriptor.id)) return false;
+      if (this.channelManager.get(descriptor.id)) {
+        this.restoreOpenDmIfRegistered(channelId);
+        return false;
+      }
       if (this.discord.dmUserAdmitted(recipientId)) return true;
       console.error(`[discord-mcpl] Kept DM ${channelId} wasn't registered at start: the DM list left its recipient out during the lookups.`);
       return false;
     });
-    if (still.length > 0) this.registerChannels(still.map(({ descriptor }) => descriptor));
+    if (still.length > 0) {
+      this.registerChannels(still.map(({ descriptor }) => descriptor));
+      for (const { channelId } of still) {
+        this.restoreOpenDmIfRegistered(channelId);
+      }
+    }
   }
 
   private registerDmDelivery(channelId: string, peer: { id?: string; name?: string }): string | undefined {
     const id = mcplChannelId('dm', channelId);
+    const wantOpen = this.shouldRestoreDmOpen(channelId) || this.channelManager.isOpen(id);
     if (peer.name) {
-      this.registerChannels([toDmDescriptor(channelId, peer.name, false, this.backscrollLimitFor(channelId), peer.id)]);
+      this.registerChannels([toDmDescriptor(channelId, peer.name, wantOpen, this.backscrollLimitFor(channelId), peer.id)]);
+      if (wantOpen) this.restoreOpenDmIfRegistered(channelId);
       return id;
     }
-    return this.channelManager.get(id) ? id : undefined;
+    if (this.channelManager.get(id)) {
+      if (wantOpen) this.restoreOpenDmIfRegistered(channelId);
+      return id;
+    }
+    return undefined;
   }
 
   /** Discord sends no threadDelete for the threads under a deleted channel. */
@@ -3892,6 +4012,9 @@ export class DiscordMcplServer {
       result.historyTruncated = backscroll.truncated;
     }
     this.subscribeRawChannel(parsed.channelId);
+    if (parsed.guildId === 'dm') {
+      this.rememberOpenDm(parsed.channelId);
+    }
     return result;
   }
 
@@ -3921,7 +4044,13 @@ export class DiscordMcplServer {
       );
     }
     const desc = found.kind === 'dm'
-      ? toDmDescriptor(parsed.channelId, found.recipientName, false, this.backscrollLimitFor(parsed.channelId), found.recipientId)
+      ? toDmDescriptor(
+          parsed.channelId,
+          found.recipientName,
+          this.shouldRestoreDmOpen(parsed.channelId),
+          this.backscrollLimitFor(parsed.channelId),
+          found.recipientId,
+        )
       : this.guildDescriptor(found.facts);
     if (desc.id !== target.id) {
       throw new RequestRefusal(
@@ -3951,6 +4080,9 @@ export class DiscordMcplServer {
     const wasOpen = this.channelManager.close(params.channelId);
     if (parsed) {
       this.unsubscribeRawChannel(parsed.channelId);
+      if (parsed.guildId === 'dm') {
+        this.forgetOpenDm(parsed.channelId);
+      }
     }
     return { closed: wasOpen || desc !== undefined };
   }
@@ -4476,6 +4608,11 @@ export class DiscordMcplServer {
       }
       this.rederiveChannels(this.registeredThreadsOf(channelId));
       this.rederiveNamed({ name: facts.name });
+    });
+    this.discord.onReconnect?.(() => {
+      void this.reconcileOpenDmsOnReconnect().catch((err) => {
+        console.error('[discord-mcpl] Reconciling open DMs after reconnect failed:', errorText(err));
+      });
     });
   }
 

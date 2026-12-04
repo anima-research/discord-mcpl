@@ -46,6 +46,9 @@ import {
 import { channelLabelFor, mcplChannelId } from './channels.js';
 import { INVALID_FORM_BODY, MISSING_ACCESS, UNKNOWN_CHANNEL } from './discord-errors.js';
 import { agentValue, errorValue, nameValue } from './source-header.js';
+import { extractComponentsV2Text, isSystemMessageType } from './components-v2.js';
+
+export { extractComponentsV2Text, isSystemMessageType } from './components-v2.js';
 
 interface NameView {
   (name: string): ChannelCandidate[];
@@ -475,21 +478,27 @@ export type EditForwardDecision =
  * embed refreshes re-send old messages with `edited_timestamp` still null.
  */
 export function editForwardDecision(
-  oldMsg: { partial?: boolean; content?: string | null } | null | undefined,
+  oldMsg: { partial?: boolean; content?: string | null; components?: readonly unknown[] | null; flags?: unknown } | null | undefined,
   newMsg: {
     content?: string | null;
+    components?: readonly unknown[] | null;
+    flags?: unknown;
     editedTimestamp?: number | null;
     guildId?: string | null;
     author?: { id: string } | null;
   },
   opts: { selfId?: string | null },
 ): EditForwardDecision {
-  if (!newMsg.content) return 'no-content';
+  const newText = newMsg.content || extractComponentsV2Text(newMsg.components, { flags: newMsg.flags });
+  if (!newText) return 'no-content';
   // A deferred slash-command reply arrives as an edit of the bot's own message.
   if (opts.selfId && newMsg.author?.id === opts.selfId) return 'self';
   if (!newMsg.editedTimestamp) return 'not-an-edit';
-  if (oldMsg && !oldMsg.partial && typeof oldMsg.content === 'string' && oldMsg.content === newMsg.content) {
-    return 'unchanged';
+  if (oldMsg && !oldMsg.partial) {
+    const oldText = oldMsg.content || extractComponentsV2Text(oldMsg.components, { flags: oldMsg.flags });
+    if (typeof oldText === 'string' && oldText.length > 0 && oldText === newText) {
+      return 'unchanged';
+    }
   }
   return 'forward';
 }
@@ -521,22 +530,39 @@ export function mentionNamedContent(m: { content?: string | null; cleanContent?:
 }
 
 /** mentionNamedContent gives null when the message's channel isn't in
- *  discord.js's cache, so raw content stands in. Discord
- *  system messages (member joins, boosts, pins…) carry no content, so their
- *  text is made from `message.type`, as the human client renders them. */
+ *  discord.js's cache, so raw content stands in. Components V2 messages carry
+ *  empty `content` and place their text in layout components (TextDisplay,
+ *  Section, Container…). Discord system messages (member joins, boosts, pins…)
+ *  carry no content, so their text is made from `message.type`, as the human
+ *  client renders them — excluding non-system types like Reply (19) and
+ *  slash/context-menu commands (20, 23). */
 export function resolveVisibleContent(m: {
   content: string;
   cleanContent?: string | null;
   channel?: unknown;
   messageSnapshots?: { size: number; values(): Iterable<ForwardSnapshot> } | null;
+  components?: readonly unknown[] | null;
+  flags?: unknown;
   type?: MessageType;
+  system?: boolean;
 }): string {
   const cleaned = mentionNamedContent(m);
   let base =
     typeof cleaned === 'string' && cleaned.length > 0
       ? cleaned
       : m.content;
-  if (base.length === 0 && m.type !== undefined && m.type !== MessageType.Default) {
+  if (base.length === 0 && m.components && m.components.length > 0) {
+    const v2 = extractComponentsV2Text(m.components, { flags: m.flags });
+    if (v2.length > 0) {
+      base = mentionNamedContent({ content: v2, cleanContent: null, channel: m.channel }) ?? v2;
+    }
+  }
+  if (
+    base.length === 0 &&
+    m.type !== undefined &&
+    isSystemMessageType(m.type) &&
+    m.system !== false
+  ) {
     base = systemMessageText(m.type);
   }
   return m.messageSnapshots && m.messageSnapshots.size > 0
@@ -718,6 +744,8 @@ export class DiscordAdapter {
   private dmRefusedHandler?: (ev: DmRefusal) => void;
   private heldDmRefusals: DmRefusal[] = [];
   private readyHandler?: () => void;
+  private hasBeenReady = false;
+  private reconnectHandler?: (info: { kind: 'ready' | 'shard-ready' | 'shard-resume'; shardId?: number }) => void;
   private channelCreateHandler?: (channel: ChannelFacts) => void;
   private channelUpdateHandler?: (channel: ChannelFacts, change: ChannelChange) => void;
   private channelDeleteHandler?: (guildId: string, channelId: string, threadIds: string[]) => void;
@@ -838,6 +866,10 @@ export class DiscordAdapter {
 
   onReady(handler: () => void): void {
     this.readyHandler = handler;
+  }
+
+  onReconnect(handler: (info: { kind: 'ready' | 'shard-ready' | 'shard-resume'; shardId?: number }) => void): void {
+    this.reconnectHandler = handler;
   }
 
   onSlashCommand(handler: (interaction: ChatInputCommandInteraction) => void): void {
@@ -2318,11 +2350,13 @@ export class DiscordAdapter {
       dbg('messageUpdate:drop', { msgId: newMsg.id, channelId: newMsg.channelId, reason: 'ingress-filtered' });
       return;
     }
-    const content = newMsg.content!;
+    const content = newMsg.content || extractComponentsV2Text(newMsg.components, { flags: newMsg.flags });
     const { channelId, id: messageId } = newMsg;
     // RFC-006: an edit's occurrence identity and its replacing rendering need the edit time and the mention-resolved body.
     const editedAt = newMsg.editedTimestamp ? new Date(newMsg.editedTimestamp).toISOString() : undefined;
-    const cleanContent = mentionNamedContent(newMsg) ?? undefined;
+    const cleanContent = (newMsg.content
+      ? mentionNamedContent(newMsg)
+      : mentionNamedContent({ content, cleanContent: null, channel: newMsg.channel }) ?? content) ?? undefined;
     // Whom the message addresses as edited, from the update's own payload: an
     // edit can add a mention or take one away. Where that isn't known, the
     // address is left out rather than read as ambient: a partial message
@@ -2523,7 +2557,12 @@ export class DiscordAdapter {
     });
 
     this.client.on('ready', () => {
+      const wasReady = this.hasBeenReady;
+      this.hasBeenReady = true;
       this.readyHandler?.();
+      if (wasReady) {
+        this.reconnectHandler?.({ kind: 'ready' });
+      }
       for (const guild of this.client.guilds.cache.values()) {
         void this.warmGuildMemberCache(guild);
       }
@@ -2596,6 +2635,9 @@ export class DiscordAdapter {
         status: this.client.ws.status,
         pingMs: this.client.ws.ping,
       });
+      if (this.hasBeenReady) {
+        this.reconnectHandler?.({ kind: 'shard-ready', shardId });
+      }
     });
 
     this.client.on('shardDisconnect', (event, shardId) => {
@@ -2624,6 +2666,7 @@ export class DiscordAdapter {
         status: this.client.ws.status,
         pingMs: this.client.ws.ping,
       });
+      this.reconnectHandler?.({ kind: 'shard-resume', shardId });
     });
 
     this.client.on('shardError', (err, shardId) => {
