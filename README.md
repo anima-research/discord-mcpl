@@ -150,6 +150,8 @@ These files let state outlive a restart. State whose file has no path stays in m
 | `DISCORD_BACKSCROLL_CHANNELS` | Per-channel limits, as comma-separated `channelId:n` pairs, with `n` from 0 to 10000. For a listed channel, `n` replaces `DISCORD_BACKSCROLL_LIMIT`, and it also caps `fetch_history`, `fetch_around` (which always returns at least the message it's centred on) and the history a host asks for when it opens the channel. | No per-channel limits. |
 | `DISCORD_CATCHUP_LIMIT` | The most messages the catch-up takes per channel, the newest after its saved position. From 1 to 10000. | 3000 |
 | `DISCORD_ATTACHMENT_INLINE_MAX_BYTES` | The largest text attachment to inline, in bytes. `0` turns text inlining off, a value above 262144 counts as 262144, and an invalid value logs an error and gives the default. Images aren't affected. | 5120 |
+| `DISCORD_AUDIO_INLINE` | `off` sends audio attachments as a link only. Otherwise wav, mp3, m4a, webm and ogg attachments (a voice message included) go to the host as audio blocks, for a model that listens. Other audio types stay a link. | on |
+| `DISCORD_AUDIO_INLINE_MAX_BYTES` | The largest audio attachment to inline, in bytes; a larger one stays a link. At most 37748736. | 25165824 |
 
 discord-mcpl reads the leading digits of `DISCORD_BACKSCROLL_LIMIT` and `DISCORD_CATCHUP_LIMIT`, and a value outside the range gives the default.
 

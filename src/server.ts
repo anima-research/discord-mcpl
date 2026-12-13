@@ -557,6 +557,35 @@ const FETCH_TIMEOUT_MS = 15_000;
 const INTERACTION_TOKEN_MS = 15 * 60_000;
 const DEFAULT_ATTACHMENT_INLINE_MAX_BYTES = 5120;
 
+// Audio attachments go to the host as MCPL audio blocks, for a model that
+// listens natively (OpenAI's input_audio takes wav, mp3, m4a, webm and ogg, so
+// a Discord voice message as it is). Each alias Discord reports maps to its
+// canonical type; any other audio type keeps the not-inlined marker.
+// DISCORD_AUDIO_INLINE=off turns it off; DISCORD_AUDIO_INLINE_MAX_BYTES sets the raw cap.
+const AUDIO_CANONICAL_TYPES: Readonly<Record<string, string>> = {
+  'audio/mpeg': 'audio/mpeg', 'audio/mp3': 'audio/mpeg', 'audio/mpeg3': 'audio/mpeg', 'audio/x-mpeg-3': 'audio/mpeg',
+  'audio/wav': 'audio/wav', 'audio/x-wav': 'audio/wav', 'audio/wave': 'audio/wav', 'audio/vnd.wave': 'audio/wav',
+  'audio/ogg': 'audio/ogg', 'audio/opus': 'audio/ogg', 'application/ogg': 'audio/ogg',
+  'audio/mp4': 'audio/mp4', 'audio/m4a': 'audio/mp4', 'audio/x-m4a': 'audio/mp4',
+  'audio/webm': 'audio/webm',
+};
+const AUDIO_EXT_TYPES: Readonly<Record<string, string>> = {
+  mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/ogg', m4a: 'audio/mp4', webm: 'audio/webm',
+};
+/** Raw bytes: base64 adds a third, and OpenAI takes up to 50 MiB per inline data URL. */
+const DEFAULT_AUDIO_INLINE_MAX_BYTES = 24 * 1024 * 1024;
+const AUDIO_FETCH_TIMEOUT_MS = 60_000;
+
+/** The canonical audio type to inline an attachment as, or undefined to leave it as a link.
+ *  A missing or generic content type falls back to the file name's extension. */
+function inlineAudioType(contentType: string | null, name: string): string | undefined {
+  const ct = (contentType || '').toLowerCase().split(';')[0]!.trim();
+  if (ct && Object.prototype.hasOwnProperty.call(AUDIO_CANONICAL_TYPES, ct)) return AUDIO_CANONICAL_TYPES[ct];
+  if (ct && ct !== 'application/octet-stream') return undefined;
+  const ext = /\.([a-z0-9]+)$/i.exec(name)?.[1]?.toLowerCase();
+  return ext && Object.prototype.hasOwnProperty.call(AUDIO_EXT_TYPES, ext) ? AUDIO_EXT_TYPES[ext] : undefined;
+}
+
 interface NormalizedImage {
   data: string;
   mimeType: string;
@@ -722,6 +751,16 @@ export class DiscordMcplServer {
     if (!raw) return 80;
     const n = parseInt(raw, 10);
     return Number.isFinite(n) && n > 0 && n <= 10000 ? n : 80;
+  }
+
+  /** See AUDIO_CANONICAL_TYPES. */
+  private get audioInlineEnabled(): boolean {
+    return (process.env.DISCORD_AUDIO_INLINE ?? '').trim().toLowerCase() !== 'off';
+  }
+
+  private get audioInlineMaxBytes(): number {
+    const n = Number(process.env.DISCORD_AUDIO_INLINE_MAX_BYTES);
+    return Number.isInteger(n) && n > 0 ? Math.min(n, 36 * 1024 * 1024) : DEFAULT_AUDIO_INLINE_MAX_BYTES;
   }
 
   private inlineCapWarnedFor?: string;
@@ -4561,21 +4600,42 @@ export class DiscordMcplServer {
       const name = nameValue(att.name);
       const ct = (att.contentType || '').toLowerCase();
       const isImage = ct.startsWith('image/');
-      const isText =
+      const audioType = !isImage && this.audioInlineEnabled ? inlineAudioType(att.contentType, att.name) : undefined;
+      const isText = !audioType && (
         ct.startsWith('text/') ||
         TEXT_EXT.test(att.name) ||
-        (att.contentType === null && att.size > 0 && att.size <= MAX_TEXT_BYTES);
+        (att.contentType === null && att.size > 0 && att.size <= MAX_TEXT_BYTES));
       try {
         if (!isImage && isText && att.size > inlineCap) {
           blocks.push(textContent(
             `[attachment: ${name}${fwd(att)} (${fmt(att.size)}) over the ${fmt(inlineCap)} inline cap — not inlined: ${link(att)}]`,
           ));
           dbg('attachment:over-inline-cap', { name: att.name, declaredSize: att.size, cap: inlineCap });
-        } else if ((isImage || isText) && att.size > fetchBudgetLeft) {
+        } else if ((isImage || isText || audioType) && att.size > fetchBudgetLeft) {
           blocks.push(textContent(
             `[attachment: ${name}${fwd(att)} (${fmt(att.size)}) not inlined — message attachment budget exhausted: ${link(att)}]`,
           ));
           dbg('attachment:budget-exhausted', { name: att.name, size: att.size, budgetLeft: fetchBudgetLeft });
+        } else if (audioType) {
+          const audioCap = this.audioInlineMaxBytes;
+          if (att.size > audioCap) {
+            blocks.push(textContent(
+              `[audio attachment: ${name}${fwd(att)} (${mediaTypeValue(audioType)}, ${fmt(att.size)}) over the ${fmt(audioCap)} audio cap — not inlined: ${link(att)}]`,
+            ));
+          } else {
+            fetchBudgetLeft -= att.size;
+            const res = await fetchWithTimeout(att.url, AUDIO_FETCH_TIMEOUT_MS);
+            if (!res.ok) throw new HttpStatusError(res.status);
+            const raw = Buffer.from(await res.arrayBuffer());
+            if (raw.length === 0 || raw.length > audioCap) {
+              blocks.push(textContent(
+                `[audio attachment: ${name}${fwd(att)} (${mediaTypeValue(audioType)}, ${fmt(raw.length)} as fetched) could not be inlined — ${link(att)}]`,
+              ));
+            } else {
+              blocks.push({ type: 'audio', data: raw.toString('base64'), mimeType: audioType } as ContentBlock);
+              blocks.push(textContent(`[audio attachment: ${name}${fwd(att)} (${mediaTypeValue(audioType)}, ${fmt(raw.length)}) — ${link(att)}]`));
+            }
+          }
         } else if (isImage) {
           if (att.size > IMAGE_FETCH_CEILING) {
             blocks.push(textContent(`[image attachment ${name}${fwd(att)} (${fmt(att.size)}) too large to fetch — ${link(att)}]`));
@@ -4616,7 +4676,7 @@ export class DiscordMcplServer {
           name: att.name,
           contentType: att.contentType,
           size: att.size,
-          kind: isImage ? 'image' : isText ? 'text' : 'other',
+          kind: isImage ? 'image' : audioType ? 'audio' : isText ? 'text' : 'other',
         });
       } catch (err) {
         const why = !URL.canParse(att.url)

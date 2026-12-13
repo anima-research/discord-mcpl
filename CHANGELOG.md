@@ -5,6 +5,19 @@ in the git log and PR descriptions.
 
 ## Unreleased
 
+### Added
+
+- **Audio attachments reach the host as audio.** A wav, mp3, m4a, webm or
+  ogg attachment, a Discord voice message included, now goes as an MCPL
+  `audio` block followed by its attachment line, as an image does, for a
+  model that listens natively (OpenAI's `input_audio`). Each type alias
+  Discord reports (`audio/mpeg3`, `audio/x-m4a`, …) is given its canonical
+  type, and a missing or generic type falls back to the file name's
+  extension. Other audio types (flac, aac) stay a link, as before. A clip
+  over `DISCORD_AUDIO_INLINE_MAX_BYTES` (24 MiB) stays a link too, and
+  `DISCORD_AUDIO_INLINE=off` turns the whole thing off. The resend after a
+  host refusal (#105) already leaves audio out with a note.
+
 ## 0.10.0 — 2026-11-28
 
 ### Added
