@@ -5,6 +5,17 @@ in the git log and PR descriptions.
 
 ## Unreleased
 
+### Fixed
+
+- **Messages sent during a Discord outage are caught up without a
+  restart.** The catch-up ran once per process, so mentions and DMs sent
+  while the gateway was down, or between two hosts in `--tcp` mode, never
+  reached the agent. It now also runs when Discord starts a new session
+  and when each host connects (#133). A message that arrives live before
+  the catch-up reaches its channel no longer hides the missed ones, nor
+  is it delivered twice (#54). This needs `DISCORD_WATERMARK_FILE`, as
+  before.
+
 ## 0.10.0 — 2026-11-28
 
 ### Added

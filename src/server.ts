@@ -627,6 +627,15 @@ interface CreateMemory {
   carries?: SentMessage[];
   edits: number;
 }
+
+/** Messages sent while no Discord session or no host could take them, until the catch-up has fetched them. */
+interface Gap {
+  /** Each channel's position before the gap, since a live message moves `forwardedWatermark` past it. */
+  from: Map<string, string>;
+  /** The messages forwarded live in those channels since, which the catch-up leaves out. */
+  live: Set<string>;
+}
+
 const RECENT_CREATES_MAX = 512;
 const DELETION_PREVIEW_MAX = 50;
 /** Entries are about a line of text each. */
@@ -708,7 +717,8 @@ export class DiscordMcplServer {
   private watermarkLoaded = false;
   private keptDmsLookedUp = false;
   private watermarkSaveFailure: string | null = null;
-  private sweepDone = false;
+  private gap: Gap | null = null;
+  private catchingUp: Promise<void> = Promise.resolve();
 
   private get catchupLimit(): number {
     const raw = process.env.DISCORD_CATCHUP_LIMIT;
@@ -1458,6 +1468,7 @@ export class DiscordMcplServer {
   async serve(conn: McplConnection): Promise<void> {
     this.conn = conn;
     this.readyConn = null;
+    this.openGap();
     if (this.policyGateUsed) {
       this.policyAnswered = new Promise((resolve) => { this.resolvePolicyAnswered = resolve; });
     }
@@ -1540,7 +1551,7 @@ export class DiscordMcplServer {
           console.error('[discord-mcpl] Delivering owed messages failed:', errorText(err));
         });
         try {
-          await this.runReconnectSweep();
+          await this.catchUp();
         } catch (err) {
           console.error('[discord-mcpl] Reconnect catch-up sweep failed:', errorText(err));
         }
@@ -3171,18 +3182,32 @@ export class DiscordMcplServer {
     }
   }
 
+  private openGap(): Gap {
+    this.ensureWatermarkLoaded();
+    const { from, live } = this.gap ?? { from: new Map<string, string>(), live: new Set<string>() };
+    for (const [channelId, id] of this.forwardedWatermark) if (!from.has(channelId)) from.set(channelId, id);
+    // A new object, so a catch-up already running doesn't close this gap as it ends.
+    return (this.gap = { from, live });
+  }
+
+  /** One at a time, so that no two deliver the same message. */
+  private catchUp(): Promise<void> {
+    const run = this.catchingUp.then(() => this.runReconnectSweep());
+    this.catchingUp = run.catch(() => {});
+    return run;
+  }
+
   private async runReconnectSweep(): Promise<void> {
-    if (this.sweepDone) return;
-    this.sweepDone = true;
     const conn = this.conn;
     if (!conn || !this.mcplEnabled) return;
     if (!isEnabled('discord.messaging', this.enabledFeatureSets)) return;
     if (!this.watermarkFile()) {
+      this.gap = null;
       dbg('sweep:skip', { reason: 'no-watermark-file' });
       return;
     }
     this.ensureSubscriptionsLoaded();
-    this.ensureWatermarkLoaded();
+    const gap = this.gap ?? this.openGap();
     const botId = this.discord.botUserId;
 
     const candidates = new Set<string>([
@@ -3192,12 +3217,13 @@ export class DiscordMcplServer {
     ]);
 
     let delivered = 0;
+    const unfinished = new Map<string, string>();
     for (const channelId of candidates) {
       if (this.isChannelMuted(channelId)) {
         dbg('sweep:skip', { channelId, reason: 'muted' });
         continue;
       }
-      const watermark = this.forwardedWatermark.get(channelId);
+      const watermark = gap.from.get(channelId);
       if (!watermark) continue;
       const isSubscribed = this.subscribedChannels.has(channelId);
 
@@ -3217,13 +3243,15 @@ export class DiscordMcplServer {
             const tallied = this.missedTally.delete(channelId);
             if (this.forwardedWatermark.delete(channelId) || tallied) this.saveWatermark();
           }
+        } else {
+          unfinished.set(channelId, watermark);
         }
         continue;
       }
       const olderLeftOut = msgs.length > this.catchupLimit;
       msgs.sort((a, b) => a.id.localeCompare(b.id, 'en-US-u-kn-true'));
       if (olderLeftOut) msgs = msgs.slice(msgs.length - this.catchupLimit);
-      msgs = msgs.filter((m) => m.authorId !== botId && !m.content.startsWith(CHX_NOOP_PREFIX));
+      msgs = msgs.filter((m) => m.authorId !== botId && !m.content.startsWith(CHX_NOOP_PREFIX) && !gap.live.has(m.id));
       if (msgs.length === 0) continue;
 
       const newestId = msgs[msgs.length - 1].id;
@@ -3245,9 +3273,10 @@ export class DiscordMcplServer {
         console.error(
           `[discord-mcpl] Catch-up held back channel ${channelId}: neither its guild nor DM identity could be ` +
             `resolved${lookupFailure ? ` (its lookup failed: ${lookupFailure})` : ''}, so its missed messages ` +
-            'were not delivered. It is tried again at the next start, unless a message forwarded live in it ' +
-            'before then moves its watermark past them.',
+            'were not delivered. It is tried again when Discord starts a new session or a host connects. After a ' +
+            'restart it is tried only if no message was forwarded live in it since.',
         );
+        unfinished.set(channelId, watermark);
         continue;
       }
       if (guildId) await this.discord.lookUpStaleParent(channelId);
@@ -3268,9 +3297,10 @@ export class DiscordMcplServer {
           `[discord-mcpl] Catch-up held back channel ${channelId}: the channel filters would withhold its ` +
             `${filtered} missed message(s), but that answer rests on facts that aren't current ` +
             `(${notCurrent}${lookupFailure ? `; channel ${channelId}'s own lookup failed: ${lookupFailure}` : ''}), so they were not ` +
-            'delivered. It is tried again at the next start, unless a message forwarded live in it before then ' +
-            'moves its watermark past them.',
+            'delivered. It is tried again when Discord starts a new session or a host connects. After a restart it ' +
+            'is tried only if no message was forwarded live in it since.',
         );
+        unfinished.set(channelId, watermark);
         continue;
       }
       if (lookupFailure) {
@@ -3284,6 +3314,7 @@ export class DiscordMcplServer {
       );
       const advance = async () => {
         if (refusalsDecided.length) await this.awaitSweepDecisions(channelId, refusalsDecided);
+        gap.from.set(channelId, newestId);
         if (guildId && this.deletedLately(guildId, channelId)) return;
         const current = this.forwardedWatermark.get(channelId);
         if (!current || newestId.localeCompare(current, 'en-US-u-kn-true') > 0) {
@@ -3369,12 +3400,14 @@ export class DiscordMcplServer {
       } catch (err) {
         dbg('sweep:send-failed', { channelId, error: errorText(err) });
         this.noteSendOutcome(sendErrorOutcome(err), kept);
+        unfinished.set(channelId, watermark);
         continue;
       }
       await advance();
       if (kept.length > 0) delivered++;
     }
 
+    if (this.gap === gap) this.gap = unfinished.size > 0 ? { from: unfinished, live: gap.live } : null;
     await this.backfillMissedTallies();
 
     this.saveWatermark();
@@ -4327,6 +4360,17 @@ export class DiscordMcplServer {
       });
     }, acceptMutation);
 
+    this.discord.onNewSession(
+      () => { this.openGap(); },
+      () => {
+        // A host still starting up runs the catch-up once it's ready.
+        if (!this.readyNow()) return;
+        void this.catchUp().catch((err) => {
+          console.error('[discord-mcpl] Catch-up after a new Discord session failed:', errorText(err));
+        });
+      },
+    );
+
     this.discord.onOwnMessage((message) => this.noteSent([message]));
 
     this.discord.onMessageDelete((channelId, messageId, isDM, info) => {
@@ -4820,6 +4864,7 @@ export class DiscordMcplServer {
       ? `[replying to ${msg.replyToUserName ? `@${nameValue(msg.replyToUserName)}` : 'unknown author'}]\n`
       : '';
     const renderedContent = `${prefixBlock}${replyMarker}${location}${nameValue(msg.authorName)}: ${senderText(msg.cleanContent)}`;
+    if (this.gap?.from.has(msg.channelId)) this.gap.live.add(msg.id);
     if (isDM || !this.deletedLately(guildId, msg.channelId)) this.forwardedWatermark.set(msg.channelId, msg.id);
     if (isDM) this.dmChannelIds.add(msg.channelId);
     this.saveWatermark();
