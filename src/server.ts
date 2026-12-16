@@ -632,7 +632,7 @@ interface CreateMemory {
 interface Gap {
   /** Each channel's position before the gap, since a live message moves `forwardedWatermark` past it. */
   from: Map<string, string>;
-  /** The messages forwarded live since, which the catch-up leaves out. */
+  /** The messages forwarded live in those channels since, which the catch-up leaves out. */
   live: Set<string>;
 }
 
@@ -3217,6 +3217,7 @@ export class DiscordMcplServer {
     ]);
 
     let delivered = 0;
+    const unfinished = new Map<string, string>();
     for (const channelId of candidates) {
       if (this.isChannelMuted(channelId)) {
         dbg('sweep:skip', { channelId, reason: 'muted' });
@@ -3242,6 +3243,8 @@ export class DiscordMcplServer {
             const tallied = this.missedTally.delete(channelId);
             if (this.forwardedWatermark.delete(channelId) || tallied) this.saveWatermark();
           }
+        } else {
+          unfinished.set(channelId, watermark);
         }
         continue;
       }
@@ -3270,9 +3273,10 @@ export class DiscordMcplServer {
         console.error(
           `[discord-mcpl] Catch-up held back channel ${channelId}: neither its guild nor DM identity could be ` +
             `resolved${lookupFailure ? ` (its lookup failed: ${lookupFailure})` : ''}, so its missed messages ` +
-            'were not delivered. It is tried again at the next start, unless a message forwarded live in it ' +
-            'before then moves its watermark past them.',
+            'were not delivered. It is tried again when Discord starts a new session or a host connects. After a ' +
+            'restart it is tried only if no message was forwarded live in it since.',
         );
+        unfinished.set(channelId, watermark);
         continue;
       }
       if (guildId) await this.discord.lookUpStaleParent(channelId);
@@ -3293,9 +3297,10 @@ export class DiscordMcplServer {
           `[discord-mcpl] Catch-up held back channel ${channelId}: the channel filters would withhold its ` +
             `${filtered} missed message(s), but that answer rests on facts that aren't current ` +
             `(${notCurrent}${lookupFailure ? `; channel ${channelId}'s own lookup failed: ${lookupFailure}` : ''}), so they were not ` +
-            'delivered. It is tried again at the next start, unless a message forwarded live in it before then ' +
-            'moves its watermark past them.',
+            'delivered. It is tried again when Discord starts a new session or a host connects. After a restart it ' +
+            'is tried only if no message was forwarded live in it since.',
         );
+        unfinished.set(channelId, watermark);
         continue;
       }
       if (lookupFailure) {
@@ -3395,13 +3400,14 @@ export class DiscordMcplServer {
       } catch (err) {
         dbg('sweep:send-failed', { channelId, error: errorText(err) });
         this.noteSendOutcome(sendErrorOutcome(err), kept);
+        unfinished.set(channelId, watermark);
         continue;
       }
       await advance();
       if (kept.length > 0) delivered++;
     }
 
-    if (this.gap === gap) this.gap = null;
+    if (this.gap === gap) this.gap = unfinished.size > 0 ? { from: unfinished, live: gap.live } : null;
     await this.backfillMissedTallies();
 
     this.saveWatermark();
@@ -4858,7 +4864,7 @@ export class DiscordMcplServer {
       ? `[replying to ${msg.replyToUserName ? `@${nameValue(msg.replyToUserName)}` : 'unknown author'}]\n`
       : '';
     const renderedContent = `${prefixBlock}${replyMarker}${location}${nameValue(msg.authorName)}: ${senderText(msg.cleanContent)}`;
-    this.gap?.live.add(msg.id);
+    if (this.gap?.from.has(msg.channelId)) this.gap.live.add(msg.id);
     if (isDM || !this.deletedLately(guildId, msg.channelId)) this.forwardedWatermark.set(msg.channelId, msg.id);
     if (isDM) this.dmChannelIds.add(msg.channelId);
     this.saveWatermark();

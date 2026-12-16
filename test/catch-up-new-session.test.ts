@@ -51,7 +51,7 @@ function fixture(t: TestContext) {
   server.markReady(server.conn);
   const settle = () => new Promise((r) => setTimeout(r, 50));
   return {
-    adapter, client, received, settle,
+    adapter, client, server, received, settle,
     /** A mention posted while the gateway can't deliver it. */
     postedUnseen: (n: number) => { history.push(n); },
     postedLive: (n: number) => {
@@ -113,3 +113,34 @@ it('a second outage during the catch-up loses and repeats nothing', async (t) =>
   await f.settle();
   assert.deepEqual(f.received.sort(), ['m1', 'm2', 'm3'], 'each reaches the agent once');
 });
+
+const down = async () => { throw new Error('the network dropped again'); };
+const failures: Array<[string, (t: TestContext, f: ReturnType<typeof fixture>) => Array<{ mock: { restore(): void } }>]> = [
+  ["its channel's history couldn't be read", (t, { adapter }) => [t.mock.method(adapter, 'fetchHistory', down)]],
+  ["its channel couldn't be identified", (t, { adapter }) => [
+    t.mock.method(adapter, 'getCachedChannelMeta', () => null), t.mock.method(adapter, 'getChannelMeta', down),
+  ]],
+  ["its channel's filter rested on old facts", (t, { adapter }) => [
+    t.mock.method(adapter, 'historyIngressReason', () => 'channel-not-allowed'),
+    t.mock.method(adapter, 'ingressFactsNotCurrent', () => 'the channel is being looked up'),
+  ]],
+  ["the host didn't take it", (t, { server }) => [t.mock.method(server.conn, 'sendRequest', down)]],
+];
+for (const [why, fail] of failures) {
+  it(`a mention the catch-up left behind because ${why} is delivered at the next session, even after a newer live one`, async (t) => {
+    t.mock.method(console, 'error', () => {});
+    const f = fixture(t);
+    f.postedUnseen(1);
+    const failing = fail(t, f);
+    f.client.ws.emit('READY', {}, 0);
+    f.client.emit('shardReady', 0);
+    await f.settle();
+    assert.deepEqual(f.received, []);
+    for (const { mock } of failing) mock.restore();
+    f.postedLive(2);
+    f.client.ws.emit('READY', {}, 0);
+    f.client.emit('shardReady', 0);
+    await f.settle();
+    assert.deepEqual(f.received.sort(), ['m1', 'm2'], 'each reaches the agent once');
+  });
+}
