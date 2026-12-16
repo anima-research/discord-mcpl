@@ -2401,6 +2401,54 @@ describe('DiscordMcplServer', () => {
     }
   });
 
+  it('a mention sent while no host was connected reaches the next host, even after a newer live one', async () => {
+    const wmPath = join(tmpdir(), `discord-mcpl-wm-${process.pid}-next-host.json`);
+    writeFileSync(wmPath, JSON.stringify({ watermarks: { c1: '100' }, dmChannels: [] }));
+    process.env.DISCORD_WATERMARK_FILE = wmPath;
+    try {
+      const first = await createTestPair();
+      const { discord } = first;
+      const mention = (id: string) => ({ id, authorId: 'u2', authorName: 'Bob', isBot: false, content: `<@bot_123> ping ${id}`, cleanContent: `@bot ping ${id}`, attachments: [], mentionsBot: true, timestamp: new Date(), reactions: [] });
+      let posted: string[] = [];
+      (discord as unknown as { fetchHistory: (channelId: string, o: { after: string }) => Promise<unknown> }).fetchHistory = async (channelId, { after }) =>
+        channelId === 'c1' ? posted.filter((id) => id > after).map(mention) : [];
+      const server = new DiscordMcplServer(discord as unknown as DiscordAdapter);
+      const firstServed = server.serve(first.serverConn);
+      await mcplHandshake(first.client);
+      const reg = await nextWithin(first.client);
+      if (reg.type === 'request') first.client.sendResponse(reg.request.id, {});
+      await new Promise((r) => setTimeout(r, 50));
+      first.client.close();
+      await firstServed;
+
+      posted = ['102', '103'];
+      const { client, serverConn } = await createTestPair();
+      const served = server.serve(serverConn);
+      const received = new Set<string>();
+      try {
+        await mcplHandshake(client);
+        const { id, content, cleanContent, authorId, authorName, isBot, timestamp } = mention('103');
+        discord.simulateMessage({
+          id, content, cleanContent, authorId, authorName, isBot, timestamp, attachments: [], mentions: ['bot_123'],
+          channelId: 'c1', channelName: 'general', guildId: 'g1', guildName: 'Test Guild',
+        } as unknown as DiscordMessageData);
+        while (received.size < 2) {
+          const next = await nextWithin(client, 2000);
+          if (next.type !== 'request') continue;
+          client.sendResponse(next.request.id, {});
+          for (const [, id] of JSON.stringify(next.request.params).matchAll(/ping (\d+)/g)) received.add(id);
+        }
+      } finally {
+        client.close();
+        await served;
+      }
+      assert.deepEqual([...received].sort(), ['102', '103']);
+    } finally {
+      delete process.env.DISCORD_WATERMARK_FILE;
+      if (existsSync(wmPath)) unlinkSync(wmPath);
+    }
+  });
+
   it("the reconnect sweep saves each channel's watermark as its block is accepted, so an exit mid-sweep can't replay it", async () => {
     const wmPath = join(tmpdir(), `discord-mcpl-wm-${process.pid}-sweep-progress.json`);
     writeFileSync(wmPath, JSON.stringify({ watermarks: { c1: '100', c2: '100' }, dmChannels: [] }));
