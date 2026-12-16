@@ -718,6 +718,7 @@ export class DiscordAdapter {
   private dmRefusedHandler?: (ev: DmRefusal) => void;
   private heldDmRefusals: DmRefusal[] = [];
   private readyHandler?: () => void;
+  private newSessionHandlers?: { started: () => void; ready: () => void };
   private channelCreateHandler?: (channel: ChannelFacts) => void;
   private channelUpdateHandler?: (channel: ChannelFacts, change: ChannelChange) => void;
   private channelDeleteHandler?: (guildId: string, channelId: string, threadIds: string[]) => void;
@@ -838,6 +839,12 @@ export class DiscordAdapter {
 
   onReady(handler: () => void): void {
     this.readyHandler = handler;
+  }
+
+  /** Discord replays nothing from before a new session. `started` runs before
+   *  the session's first message, `ready` once its servers have loaded. */
+  onNewSession(started: () => void, ready: () => void): void {
+    this.newSessionHandlers = { started, ready };
   }
 
   onSlashCommand(handler: (interaction: ChatInputCommandInteraction) => void): void {
@@ -2589,6 +2596,8 @@ export class DiscordAdapter {
       dbg('gateway:warn', { message });
     });
 
+    this.client.ws.on(GatewayDispatchEvents.Ready, () => this.newSessionHandlers?.started());
+
     this.client.on('shardReady', (shardId, unavailableGuilds) => {
       dbg('gateway:shard-ready', {
         shardId,
@@ -2596,6 +2605,7 @@ export class DiscordAdapter {
         status: this.client.ws.status,
         pingMs: this.client.ws.ping,
       });
+      this.newSessionHandlers?.ready();
     });
 
     this.client.on('shardDisconnect', (event, shardId) => {

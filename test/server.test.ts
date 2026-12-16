@@ -116,6 +116,7 @@ class MockDiscordAdapter {
   onGuildDelete(): void {}
   onGuildAvailable(): void {}
   onThreadsSynced(): void {}
+  onNewSession(): void {}
   isStale(): boolean {
     return false;
   }

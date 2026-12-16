@@ -105,7 +105,7 @@ function wire(respond: Responder, opts: { open?: boolean; host?: ReturnType<type
     botUserId: 'bot',
     onMessage: noop, onReaction: noop,
     onChannelCreate: noop, onChannelUpdate: noop, onChannelDelete: noop, onGuildCreate: noop,
-    onGuildRename: noop, onThreadUpdate: noop, onThreadDelete: noop, onThreadsSynced: noop, onGuildDelete: noop, onGuildAvailable: noop,
+    onGuildRename: noop, onThreadUpdate: noop, onThreadDelete: noop, onThreadsSynced: noop, onNewSession: noop, onGuildDelete: noop, onGuildAvailable: noop,
     onChannelRefreshed: noop,
     onChannelStale: noop,
     refreshStale: async () => {},
